@@ -1,0 +1,23 @@
+# Virtual environment
+venv/
+
+# Environment variables (never push this)
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Eval output files
+tests/eval_*.json
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
