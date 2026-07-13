@@ -116,33 +116,42 @@ def dry_run_query(sql: str) -> tuple[str | None, str]:
         return sql_stripped + ";", "Showing query results directly — read-only, safe."
 
     elif query_type == "DELETE":
-        # Handle: DELETE FROM tablename [alias] WHERE ...
-        match = re.search(
-            r"DELETE\s+FROM\s+(\w+)(?:\s+\w+)?\s*(WHERE\s+.+)?$",
+        sql_stripped_clean = sql_stripped
+
+        # Handle non-standard: DELETE alias FROM table [alias] WHERE ...
+        # e.g. DELETE o FROM orders o WHERE o.status = 'cancelled'
+        nonstandard = re.search(
+            r"DELETE\s+\w+\s+FROM\s+(\w+)(?:\s+(?:AS\s+)?\w+)?\s*(WHERE\s+.+)?$",
             sql_stripped,
             re.IGNORECASE | re.DOTALL,
         )
+        standard = re.search(
+            r"DELETE\s+FROM\s+(\w+)(?:\s+(?:AS\s+)?\w+)?\s*(WHERE\s+.+)?$",
+            sql_stripped,
+            re.IGNORECASE | re.DOTALL,
+        )
+
+        match = nonstandard or standard
         if match:
-            table_name = match.group(1)
+            table_name   = match.group(1)
             where_clause = match.group(2) or ""
-            # Strip alias from WHERE clause (e.g. o.status -> status)
-            where_clean = re.sub(r"\b\w+\.", "", where_clause)
-            preview = f"SELECT * FROM {table_name} {where_clean};".strip()
+            where_clean  = re.sub(r"\b\w+\.", "", where_clause)
+            preview      = f"SELECT * FROM {table_name} {where_clean};".strip()
             return preview, f"Rows that will be DELETED from `{table_name}`"
         return None, "Could not parse DELETE — review SQL carefully."
 
     elif query_type == "UPDATE":
-        # Handle: UPDATE tablename [alias] SET ... WHERE ...
+        # Handle: UPDATE tablename [AS] [alias] SET ... WHERE ...
         match = re.search(
-            r"UPDATE\s+(\w+)(?:\s+\w+)?\s+SET\s+.+?(WHERE\s+.+)?$",
+            r"UPDATE\s+(\w+)(?:\s+(?:AS\s+)?\w+)?\s+SET\s+.+?(WHERE\s+.+)?$",
             sql_stripped,
             re.IGNORECASE | re.DOTALL,
         )
         if match:
-            table_name = match.group(1)
+            table_name   = match.group(1)
             where_clause = match.group(2) or ""
-            where_clean = re.sub(r"\b\w+\.", "", where_clause)
-            preview = f"SELECT * FROM {table_name} {where_clean};".strip()
+            where_clean  = re.sub(r"\b\w+\.", "", where_clause)
+            preview      = f"SELECT * FROM {table_name} {where_clean};".strip()
             return preview, f"Rows that will be UPDATED in `{table_name}` (showing current values)"
         return None, "Could not parse UPDATE — review SQL carefully."
 

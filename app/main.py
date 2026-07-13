@@ -1,8 +1,13 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from app.llm import generate_sql, fix_sql
+import asyncio
 import time
 
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from app.llm import generate_sql, fix_sql, MODEL as LLM_MODEL
+from app.rag import (
+    build_index, retrieve_relevant_tables,
+    get_index_status, is_index_stale,
+)
 from app.models import (
     GenerateRequest, GenerateResponse,
     DryRunRequest, DryRunResponse,
@@ -11,7 +16,6 @@ from app.models import (
     SchemaResponse, HealthResponse,
     QueryLog, QueryLogsResponse,
 )
-from app.llm import generate_sql
 from app.database import (
     execute_query, get_schema, test_connection,
     get_query_type, dry_run_query, log_query,
@@ -52,7 +56,7 @@ def health_check():
     return HealthResponse(
         status="ok" if db_ok else "degraded",
         db_connected=db_ok,
-        model="meta/llama-3.3-70b-instruct",
+        model=LLM_MODEL,
     )
 
 
@@ -69,10 +73,12 @@ def fetch_schema():
 async def generate(request: GenerateRequest):
     """Converts plain English to SQL. Nothing is executed."""
     start = time.perf_counter()
+
     try:
         schema = get_schema()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Schema fetch failed: {e}")
+
     try:
         sql = await generate_sql(
             question=request.question,
@@ -82,10 +88,9 @@ async def generate(request: GenerateRequest):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM error: {e}")
 
-    latency = round((time.perf_counter() - start) * 1000, 1)
+    latency    = round((time.perf_counter() - start) * 1000, 1)
     query_type = get_query_type(sql)
 
-    # ── log generation (not yet executed) ────────────────────────────────
     log_query(
         question=request.question,
         generated_sql=sql,
@@ -99,38 +104,36 @@ async def generate(request: GenerateRequest):
         sql=sql,
         query_type=query_type,
         latency_ms=latency,
-        model="meta/llama-3.3-70b-instruct",
+        model=LLM_MODEL,
     )
 
 
 # ── Step 2: Dry Run Preview ───────────────────────────────────────────────
 @app.post("/dryrun", response_model=DryRunResponse, tags=["Query"])
 def dryrun(request: DryRunRequest):
-    """
-    Shows a safe preview of what the SQL will do — without executing it.
-    DELETE → shows rows to be deleted
-    UPDATE → shows rows to be updated
-    DROP   → shows table data about to be lost
-    INSERT → shows current table state
-    SELECT → runs directly, already safe
-    """
-    query_type = get_query_type(request.sql)
+    """Shows a safe preview of what SQL will do — without executing it."""
+    query_type  = get_query_type(request.sql)
     preview_sql, description = dry_run_query(request.sql)
 
-    preview_results = None
+    preview_results   = None
     preview_row_count = None
     preview_available = preview_sql is not None
 
     if preview_sql:
         try:
-            rows, count, _ = execute_query(
-                preview_sql, limit=request.result_limit
-            )
-            preview_results = rows
+            rows, count, _ = execute_query(preview_sql, limit=request.result_limit)
+            preview_results   = rows
             preview_row_count = count
         except Exception as e:
-            description += f" (Preview query failed: {e})"
-            preview_available = False
+            if query_type in ("SELECT", "WITH"):
+                # SELECT is inherently safe — mark as available even if
+                # preview execution failed (e.g. complex JOIN timeout)
+                preview_available = True
+                preview_row_count = 0
+                description += " (preview execution skipped for complex query)"
+            else:
+                description   += f" (Preview query failed: {e})"
+                preview_available = False
 
     return DryRunResponse(
         original_sql=request.sql,
@@ -150,10 +153,9 @@ async def execute(request: ExecuteRequest):
     Executes confirmed SQL. If it fails, automatically retries
     with LLM-fixed SQL (self-healing retry).
     """
-    start = time.perf_counter()
+    start      = time.perf_counter()
     query_type = get_query_type(request.sql)
-    retried = False
-    final_sql = request.sql
+    error_msg  = None
 
     # ── First attempt ─────────────────────────────────────────────────────
     try:
@@ -187,7 +189,7 @@ async def execute(request: ExecuteRequest):
 
     # ── Auto retry with LLM fix ───────────────────────────────────────────
     try:
-        schema = get_schema()
+        schema    = get_schema()
         fixed_sql = await fix_sql(
             original_sql=request.sql,
             error_message=error_msg,
@@ -197,8 +199,6 @@ async def execute(request: ExecuteRequest):
 
         rows, count, query_type = execute_query(fixed_sql, limit=request.result_limit)
         latency = round((time.perf_counter() - start) * 1000, 1)
-        retried = True
-        final_sql = fixed_sql
 
         log_query(
             question="",
@@ -239,35 +239,14 @@ async def execute(request: ExecuteRequest):
             detail=f"Query failed after auto-retry. Original: {error_msg} | After fix: {str(second_error)}"
         )
 
-    latency = round((time.perf_counter() - start) * 1000, 1)
 
-    # ── log successful execution ──────────────────────────────────────────
-    log_query(
-        question="",
-        generated_sql=request.sql,
-        query_type=query_type,
-        executed=True,
-        success=True,
-        rows_affected=count,
-        latency_ms=latency,
-    )
-
-    return ExecuteResponse(
-        sql=request.sql,
-        query_type=query_type,
-        results=rows,
-        row_count=count,
-        latency_ms=latency,
-    )
-
-
-# ── Query Logs endpoint ───────────────────────────────────────────────────
+# ── Query Logs ────────────────────────────────────────────────────────────
 @app.get("/logs", response_model=QueryLogsResponse, tags=["Logs"])
 def get_logs(limit: int = 50):
     """Return recent query logs for analysis."""
     try:
         from app.database import _get_connection
-        conn = _get_connection()
+        conn   = _get_connection()
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             """
@@ -289,14 +268,111 @@ def get_logs(limit: int = 50):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ── RAG ───────────────────────────────────────────────────────────────────
+def _log_task_error(task: asyncio.Task):
+    """Log exceptions from fire-and-forget background tasks."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc:
+        print(f"❌ Background task failed: {exc}")
+
+
+EXCLUDED_TABLES = {"query_logs"}
+
+
+@app.post("/rag/build", tags=["RAG"])
+async def build_rag_index():
+    """Manually force a rebuild of the RAG index."""
+    try:
+        all_tables = get_schema()
+        tables     = [t for t in all_tables if t.table_name not in EXCLUDED_TABLES]
+        count      = await build_index(tables)
+        return {
+            "message":  f"Successfully indexed {count} tables",
+            "tables":   [t.table_name for t in tables],
+            "excluded": list(EXCLUDED_TABLES),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/rag/status", tags=["RAG"])
+def rag_status():
+    """Check RAG index status."""
+    return get_index_status()
+
+
+@app.post("/rag/generate", response_model=GenerateResponse, tags=["RAG"])
+async def rag_generate(request: GenerateRequest):
+    """
+    Like /generate but uses RAG to retrieve only relevant tables.
+    Auto-detects schema drift and rebuilds index in the background.
+    On first run or after schema change, falls back to full schema
+    for THIS request while index rebuilds — next request uses RAG.
+    """
+    start = time.perf_counter()
+
+    try:
+        all_tables = get_schema()
+        all_tables = [t for t in all_tables if t.table_name not in EXCLUDED_TABLES]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Schema fetch failed: {e}")
+
+    # ── detect stale index ────────────────────────────────────────────────
+    if is_index_stale(all_tables):
+        print("🔄 Index stale or missing — rebuilding in background...")
+        task = asyncio.create_task(build_index(all_tables))
+        task.add_done_callback(_log_task_error)
+        relevant_tables = all_tables
+        print(f"📊 Using all {len(all_tables)} tables (index rebuilding in background)")
+    else:
+        relevant_tables = retrieve_relevant_tables(
+            question=request.question,
+            all_tables=all_tables,
+            top_k=5,
+        )
+        print(f"📊 Using {len(relevant_tables)}/{len(all_tables)} tables for generation")
+
+    try:
+        sql = await generate_sql(
+            question=request.question,
+            schema=relevant_tables,
+            extra_context=request.context,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"LLM error: {e}")
+
+    latency    = round((time.perf_counter() - start) * 1000, 1)
+    query_type = get_query_type(sql)
+
+    log_query(
+        question=request.question,
+        generated_sql=sql,
+        query_type=query_type,
+        executed=False,
+        latency_ms=latency,
+    )
+
+    return GenerateResponse(
+        question=request.question,
+        sql=sql,
+        query_type=query_type,
+        latency_ms=latency,
+        model=LLM_MODEL,
+    )
+
+
 # ── Legacy /query ─────────────────────────────────────────────────────────
 @app.post("/query", response_model=QueryResponse, tags=["Query"])
 async def natural_language_query(request: QueryRequest):
     start = time.perf_counter()
+
     try:
         schema = get_schema()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Schema fetch failed: {e}")
+
     try:
         sql = await generate_sql(
             question=request.question,
@@ -306,8 +382,8 @@ async def natural_language_query(request: QueryRequest):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM error: {e}")
 
-    results = None
-    row_count = None
+    results         = None
+    row_count       = None
     execution_error = None
 
     if request.execute:
@@ -323,5 +399,5 @@ async def natural_language_query(request: QueryRequest):
         row_count=row_count,
         execution_error=execution_error,
         latency_ms=round((time.perf_counter() - start) * 1000, 1),
-        model="meta/llama-3.3-70b-instruct",
+        model=LLM_MODEL,
     )

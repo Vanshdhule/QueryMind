@@ -196,6 +196,13 @@ question = st.text_area(
 )
 limit = st.slider("Max rows", 10, 500, 100, step=10)
 
+# RAG toggle
+use_rag = st.toggle(
+    "🔍 Use RAG (retrieve relevant tables only)",
+    value=False,
+    help="RAG embeds your question and retrieves only the most relevant tables instead of sending all tables to the LLM"
+)
+
 
 # ══════════════════════════════════════════════════════════════════════════
 # STEP 1 — GENERATE SQL
@@ -206,16 +213,25 @@ if st.button("⚡  Generate SQL", type="primary"):
     if question.strip():
         with st.spinner("Generating SQL with Llama 3.3 70B..."):
             try:
-                result = call_generate(question.strip())
+                # Use RAG endpoint or standard endpoint
+                endpoint = "rag/generate" if use_rag else "generate"
+                r = httpx.post(
+                    f"{API_BASE}/{endpoint}",
+                    json={"question": question.strip()},
+                    timeout=60,
+                )
+                result = r.json()
                 if "detail" in result:
                     st.error(f"❌ {result['detail']}")
                 else:
                     st.session_state.generated = result
-                    st.session_state.dry_run = None
-                    st.session_state.executed = None
-                    st.session_state.nl_input = question.strip()
+                    st.session_state.dry_run   = None
+                    st.session_state.executed  = None
+                    st.session_state.nl_input  = question.strip()
                     if question.strip() not in st.session_state.history:
                         st.session_state.history.append(question.strip())
+                    if use_rag:
+                        st.info("🔍 RAG mode — only relevant tables were sent to the LLM")
             except Exception as e:
                 st.error(f"❌ Could not reach API: {e}")
     else:
@@ -396,7 +412,27 @@ if st.session_state.executed:
 # ══════════════════════════════════════════════════════════════════════════
 with st.sidebar:
     st.markdown("---")
-    st.markdown("### 📊 Query Logs")
+    st.markdown("### 🔍 RAG Index")
+    try:
+        rag_info = httpx.get(f"{API_BASE}/rag/status", timeout=5).json()
+        status   = rag_info.get("status", "unknown")
+        count    = rag_info.get("indexed_tables", 0)
+        if status == "ready":
+            st.markdown(f'<p style="color:#3dd68c;font-size:12px;">● {count} tables indexed</p>', unsafe_allow_html=True)
+        else:
+            st.markdown('<p style="color:#f0a429;font-size:12px;">● Index will build automatically on first RAG query</p>', unsafe_allow_html=True)
+    except Exception:
+        st.markdown('<p style="color:#6b6b88;font-size:12px;">● Status unknown</p>', unsafe_allow_html=True)
+
+    if st.button("🔨 Force Rebuild Index", key="build_rag"):
+        with st.spinner("Rebuilding vector index..."):
+            try:
+                r    = httpx.post(f"{API_BASE}/rag/build", timeout=60)
+                data = r.json()
+                st.success(f"✅ {data['message']}")
+            except Exception as e:
+                st.error(f"❌ {e}")
+
     if st.button("View Logs", key="view_logs"):
         try:
             r = httpx.get(f"{API_BASE}/logs?limit=20", timeout=10)

@@ -18,10 +18,10 @@ from app.models import TableInfo
 client = AsyncOpenAI(
     api_key=settings.nvidia_api_key,
     base_url="https://integrate.api.nvidia.com/v1",
-    http_client=httpx.AsyncClient(timeout=60.0),
+    http_client=httpx.AsyncClient(timeout=120.0),  # 120s to handle sequential RAG rebuild calls
 )
 
-MODEL = "meta/llama-3.3-70b-instruct"
+MODEL = "mistralai/mistral-medium-3.5-128b"
 
 
 # ── schema → DDL string ──────────────────────────────────────────────────
