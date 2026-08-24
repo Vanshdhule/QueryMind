@@ -1,3 +1,4 @@
+# app/rag.py
 """
 Schema-Aware RAG Pipeline for QueryMind.
 Works on ANY MySQL schema — domain hints are inferred dynamically

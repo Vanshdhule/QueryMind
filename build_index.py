@@ -1,3 +1,5 @@
+# build_index.py
+
 """
 Run this once to build the ChromaDB vector index from your MySQL schema.
 Run again whenever your database schema changes.

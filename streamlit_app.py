@@ -1,3 +1,4 @@
+# streamlit_app.py
 import streamlit as st
 import httpx
 
@@ -193,6 +194,7 @@ question = st.text_area(
     placeholder="e.g. Delete all cancelled orders...",
     height=100,
     label_visibility="collapsed",
+    key="question_input",
 )
 limit = st.slider("Max rows", 10, 500, 100, step=10)
 

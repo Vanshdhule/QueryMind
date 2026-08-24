@@ -1,3 +1,4 @@
+# app/llm.py
 """
 LLM integration — NVIDIA NIM (Llama 3.3 70B Instruct).
 
@@ -21,7 +22,7 @@ client = AsyncOpenAI(
     http_client=httpx.AsyncClient(timeout=120.0),  # 120s to handle sequential RAG rebuild calls
 )
 
-MODEL = "mistralai/mistral-medium-3.5-128b"
+MODEL = "meta/llama-3.2-3b-instruct"
 
 
 # ── schema → DDL string ──────────────────────────────────────────────────

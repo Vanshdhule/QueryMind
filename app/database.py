@@ -1,3 +1,4 @@
+# app\database.py
 """
 MySQL connectivity using mysql-connector-python.
 Connection pooling is used so every FastAPI request gets a connection
@@ -116,8 +117,6 @@ def dry_run_query(sql: str) -> tuple[str | None, str]:
         return sql_stripped + ";", "Showing query results directly — read-only, safe."
 
     elif query_type == "DELETE":
-        sql_stripped_clean = sql_stripped
-
         # Handle non-standard: DELETE alias FROM table [alias] WHERE ...
         # e.g. DELETE o FROM orders o WHERE o.status = 'cancelled'
         nonstandard = re.search(
